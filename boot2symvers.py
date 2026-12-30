@@ -13,7 +13,7 @@ tables end and also ends where __ksymtab_strings begins. CRCs are read from
 the input files, never computed or guessed.
 """
 from __future__ import annotations
-import argparse, array, bz2, gzip, io, json, lzma, re, shutil, struct, subprocess, sys, zlib
+import argparse, array, bz2, gzip, io, json, lzma, re, os, shutil, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
 MIN_RUN = 8
@@ -213,6 +213,39 @@ class Elf:
         for va, off, sz in loads:
             img[va - base:va - base + sz] = self.d[off:off + sz]
         return bytes(img), base
+
+
+# Input files
+SHARED_STORAGE = ('/sdcard/', '/storage/', '/mnt/')
+
+
+def find_input(path):
+    """Resolve an input path, also looking in the usual places for a bare name."""
+    path = path.expanduser()
+    if path.exists() or path.parent != Path('.'):
+        return path
+    for folder in (Path('..'), Path(__file__).resolve().parent.parent, Path.home(),
+                   Path('/sdcard'), Path('/sdcard/Download')):
+        if (folder / path).is_file():
+            log(f'{path} found in {folder}')
+            return folder / path
+    return path
+
+
+def stage_input(path, tmp):
+    """Copy an input from shared or read-only storage into tmp; return the path to read.
+
+    Each copy gets its own folder, so equal file names do not overwrite each other.
+    """
+    full = path.resolve()
+    if not full.is_file():
+        return path
+    if not full.as_posix().startswith(SHARED_STORAGE) and os.access(full.parent, os.W_OK):
+        return path
+    copy = Path(tempfile.mkdtemp(dir=tmp)) / full.name
+    log(f'copying {path} to temporary storage')
+    shutil.copyfile(full, copy)
+    return copy
 
 
 # Android images and ramdisks
@@ -999,10 +1032,12 @@ def main(argv=None):
     ap.add_argument('--dump', type=Path, help='folder to save Image and kernel.config')
     args = ap.parse_args(argv)
     report = {'status': 'failed'}
+    tmp = None
     try:
+        tmp = tempfile.TemporaryDirectory(prefix='boot2symvers-')
         kernel, blobs, warnings = None, [], []
-        for path in args.input:
-            data, ramdisk, meta = split_image(path.read_bytes())
+        for path in map(find_input, args.input):
+            data, ramdisk, meta = split_image(stage_input(path, tmp.name).read_bytes())
             meta['input'] = str(path)
             if data:
                 if kernel:
@@ -1085,6 +1120,9 @@ def main(argv=None):
     except (ToolError, OSError, struct.error, IndexError, zlib.error, lzma.LZMAError) as e:
         report['error'] = str(e)
         code = 2
+    finally:
+        if tmp:
+            tmp.cleanup()
     if args.json:
         print(json.dumps(report, indent=2))
     else:
